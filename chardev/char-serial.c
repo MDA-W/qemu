@@ -41,17 +41,14 @@
 
 #ifdef _WIN32
 
-static bool serial_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+static void qmp_chardev_open_serial(Chardev *chr,
+                                    ChardevBackend *backend,
+                                    bool *be_opened,
+                                    Error **errp)
 {
     ChardevHostdev *serial = backend->u.serial.data;
-    int ret = win_chr_serial_init(chr, serial->device, errp);
-    if (ret < 0) {
-        return false;
-    }
 
-    qemu_chr_be_event(chr, CHR_EVENT_OPENED);
-
-    return true;
+    win_chr_serial_init(chr, serial->device, errp);
 }
 
 #elif defined(__linux__) || defined(__sun__) || defined(__FreeBSD__)      \
@@ -179,7 +176,7 @@ static void tty_serial_init(int fd, int speed,
     tcsetattr(fd, TCSANOW, &tty);
 }
 
-static int serial_chr_ioctl(Chardev *chr, int cmd, void *arg)
+static int tty_serial_ioctl(Chardev *chr, int cmd, void *arg)
 {
     FDChardev *s = FD_CHARDEV(chr);
     QIOChannelFile *fioc = QIO_CHANNEL_FILE(s->ioc_in);
@@ -261,7 +258,10 @@ static int serial_chr_ioctl(Chardev *chr, int cmd, void *arg)
     return 0;
 }
 
-static bool serial_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+static void qmp_chardev_open_serial(Chardev *chr,
+                                    ChardevBackend *backend,
+                                    bool *be_opened,
+                                    Error **errp)
 {
     ChardevHostdev *serial = backend->u.serial.data;
     int fd;
@@ -269,27 +269,24 @@ static bool serial_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
     fd = qmp_chardev_open_file_source(serial->device, O_RDWR | O_NONBLOCK,
                                       errp);
     if (fd < 0) {
-        return false;
+        return;
     }
     if (!qemu_set_blocking(fd, false, errp)) {
         close(fd);
-        return false;
+        return;
     }
     tty_serial_init(fd, 115200, 'N', 8, 1);
 
     if (!qemu_chr_open_fd(chr, fd, fd, errp)) {
         close(fd);
-        return false;
+        return;
     }
-
-    qemu_chr_be_event(chr, CHR_EVENT_OPENED);
-    return true;
 }
 #endif /* __linux__ || __sun__ */
 
 #ifdef HAVE_CHARDEV_SERIAL
-static void serial_chr_parse(QemuOpts *opts, ChardevBackend *backend,
-                             Error **errp)
+static void qemu_chr_parse_serial(QemuOpts *opts, ChardevBackend *backend,
+                                  Error **errp)
 {
     const char *device = qemu_opt_get(opts, "path");
     ChardevHostdev *serial;
@@ -308,10 +305,10 @@ static void char_serial_class_init(ObjectClass *oc, const void *data)
 {
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    cc->chr_parse = serial_chr_parse;
-    cc->chr_open = serial_chr_open;
+    cc->parse = qemu_chr_parse_serial;
+    cc->open = qmp_chardev_open_serial;
 #ifndef _WIN32
-    cc->chr_ioctl = serial_chr_ioctl;
+    cc->chr_ioctl = tty_serial_ioctl;
 #endif
 }
 

@@ -26,16 +26,19 @@
 #include "chardev/char.h"
 #include "qemu/module.h"
 
-static bool null_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+static void null_chr_open(Chardev *chr,
+                          ChardevBackend *backend,
+                          bool *be_opened,
+                          Error **errp)
 {
-    return true;
+    *be_opened = false;
 }
 
 static void char_null_class_init(ObjectClass *oc, const void *data)
 {
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    cc->chr_open = null_chr_open;
+    cc->open = null_chr_open;
 }
 
 static const TypeInfo char_null_type_info = {

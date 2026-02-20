@@ -5527,6 +5527,9 @@
 #     Non-standard, but default.  Do not set to 'off' when using
 #     'qemu-img convert' with subformat=dynamic.
 #
+# @backing-file: File name of a parent image for creating a
+#     differencing disk
+#
 # Since: 2.12
 ##
 { 'struct': 'BlockdevCreateOptionsVhdx',
@@ -5535,7 +5538,8 @@
             '*log-size':            'size',
             '*block-size':          'size',
             '*subformat':           'BlockdevVhdxSubformat',
-            '*block-state-zero':    'bool' } }
+            '*block-state-zero':    'bool',
+            '*backing-file':        'str' } }
 
 ##
 # @BlockdevVpcSubformat:

@@ -169,7 +169,8 @@ static void print_loc(void)
     }
 }
 
-char *real_time_iso8601(void)
+static char *
+real_time_iso8601(void)
 {
     g_autoptr(GDateTime) dt = g_date_time_new_now_utc();
     return g_date_time_format_iso8601(dt);

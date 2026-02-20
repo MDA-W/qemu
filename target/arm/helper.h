@@ -1,14 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
-#ifndef HELPER__H
-#define HELPER__H
+#include "tcg/helper.h"
 
-#include "exec/helper-proto-common.h"
-#include "exec/helper-gen-common.h"
+#ifdef TARGET_AARCH64
+#include "tcg/helper-a64.h"
+#include "tcg/helper-sve.h"
+#include "tcg/helper-sme.h"
+#endif
 
-#define HELPER_H "tcg/helper-defs.h"
-#include "exec/helper-proto.h.inc"
-#include "exec/helper-gen.h.inc"
-#undef HELPER_H
-
-#endif /* HELPER__H */
+#include "tcg/helper-mve.h"

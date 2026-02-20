@@ -219,3 +219,41 @@ void vhdx_metadata_entry_le_export(VHDXMetadataTableEntry *e)
     e->length = cpu_to_le32(e->length);
     e->data_bits = cpu_to_le32(e->data_bits);
 }
+
+
+/* Parent locator header and entries */
+void vhdx_parent_locator_header_le_import(VHDXParentLocatorHeader *h)
+{
+    assert(h != NULL);
+
+    leguid_to_cpus(&h->locator_type);
+    h->key_value_count = le16_to_cpu(h->key_value_count);
+}
+
+void vhdx_parent_locator_header_le_export(VHDXParentLocatorHeader *h)
+{
+    assert(h != NULL);
+
+    cpu_to_leguids(&h->locator_type);
+    h->key_value_count = cpu_to_le16(h->key_value_count);
+}
+
+void vhdx_parent_locator_entry_le_import(VHDXParentLocatorEntry *e)
+{
+    assert(e != NULL);
+
+    e->key_offset = le32_to_cpu(e->key_offset);
+    e->value_offset = le32_to_cpu(e->value_offset);
+    e->key_length = le16_to_cpu(e->key_length);
+    e->value_length = le16_to_cpu(e->value_length);
+}
+
+void vhdx_parent_locator_entry_le_export(VHDXParentLocatorEntry *e)
+{
+    assert(e != NULL);
+
+    e->key_offset = cpu_to_le32(e->key_offset);
+    e->value_offset = cpu_to_le32(e->value_offset);
+    e->key_length = cpu_to_le16(e->key_length);
+    e->value_length = cpu_to_le16(e->value_length);
+}

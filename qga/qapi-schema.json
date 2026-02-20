@@ -1879,8 +1879,7 @@
 ##
 # @GuestNetworkRoute:
 #
-# Route information.  Supported on Linux (since 9.1) and Windows
-# (since 11.0).
+# Route information, currently, only linux supported.
 #
 # @iface: The destination network or host's egress network interface
 #     in the routing table
@@ -1917,7 +1916,7 @@
 #
 # @version: IP version (4 or 6)
 #
-# Since: 9.1 (Linux only); 11.0 (Windows)
+# Since: 9.1
 ##
 { 'struct': 'GuestNetworkRoute',
   'data': {'iface': 'str',
@@ -1937,7 +1936,7 @@
            '*nexthop': 'str',
            'version': 'int'
            },
-  'if': { 'any': ['CONFIG_LINUX', 'CONFIG_WIN32'] } }
+  'if': 'CONFIG_LINUX' }
 
 ##
 # @guest-network-get-route:
@@ -1946,9 +1945,9 @@
 #
 # Returns: List of route info of guest.
 #
-# Since: 9.1 (Linux only); 11.0 (Windows)
+# Since: 9.1
 ##
 { 'command': 'guest-network-get-route',
   'returns': ['GuestNetworkRoute'],
-  'if': { 'any': ['CONFIG_LINUX', 'CONFIG_WIN32'] }
+  'if': 'CONFIG_LINUX'
 }

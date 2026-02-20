@@ -203,7 +203,10 @@ static void hub_chr_update_read_handlers(Chardev *chr)
     }
 }
 
-static bool hub_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+static void qemu_chr_open_hub(Chardev *chr,
+                                 ChardevBackend *backend,
+                                 bool *be_opened,
+                                 Error **errp)
 {
     ChardevHub *hub = backend->u.hub.data;
     HubChardev *d = HUB_CHARDEV(chr);
@@ -213,7 +216,7 @@ static bool hub_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
 
     if (list == NULL) {
         error_setg(errp, "hub: 'chardevs' list is not defined");
-        return false;
+        return;
     }
 
     while (list) {
@@ -223,29 +226,27 @@ static bool hub_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
         if (s == NULL) {
             error_setg(errp, "hub: chardev can't be found by id '%s'",
                        list->value);
-            return false;
+            return;
         }
         if (CHARDEV_IS_HUB(s) || CHARDEV_IS_MUX(s)) {
             error_setg(errp, "hub: multiplexers and hub devices can't be "
                        "stacked, check chardev '%s', chardev should not "
                        "be a hub device or have 'mux=on' enabled",
                        list->value);
-            return false;
+            return;
         }
         if (!hub_chr_attach_chardev(d, s, errp)) {
-            return false;
+            return;
         }
         list = list->next;
     }
 
-    /*
-     * Closed until an explicit event from backend, so we don't
-     * send CHR_EVENT_OPENED now.
-     */
-    return true;
+    /* Closed until an explicit event from backend */
+    *be_opened = false;
 }
 
-static void hub_chr_parse(QemuOpts *opts, ChardevBackend *backend, Error **errp)
+static void qemu_chr_parse_hub(QemuOpts *opts, ChardevBackend *backend,
+                                  Error **errp)
 {
     ChardevHub *hub;
     strList **tail;
@@ -275,8 +276,8 @@ static void char_hub_class_init(ObjectClass *oc, const void *data)
 {
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    cc->chr_parse = hub_chr_parse;
-    cc->chr_open = hub_chr_open;
+    cc->parse = qemu_chr_parse_hub;
+    cc->open = qemu_chr_open_hub;
     cc->chr_write = hub_chr_write;
     cc->chr_add_watch = hub_chr_add_watch;
     /* We handle events from backends only */

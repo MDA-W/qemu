@@ -68,7 +68,7 @@ static const char *mig_state_to_str(enum vfio_device_mig_state state)
 }
 
 static QapiVfioMigrationState
-mig_state_to_qapi_state(enum vfio_device_mig_state state, bool prepare)
+mig_state_to_qapi_state(enum vfio_device_mig_state state)
 {
     switch (state) {
     case VFIO_DEVICE_STATE_STOP:
@@ -84,17 +84,15 @@ mig_state_to_qapi_state(enum vfio_device_mig_state state, bool prepare)
     case VFIO_DEVICE_STATE_PRE_COPY:
         return QAPI_VFIO_MIGRATION_STATE_PRE_COPY;
     case VFIO_DEVICE_STATE_PRE_COPY_P2P:
-        return prepare ? QAPI_VFIO_MIGRATION_STATE_PRE_COPY_P2P_PREPARE :
-                         QAPI_VFIO_MIGRATION_STATE_PRE_COPY_P2P;
+        return QAPI_VFIO_MIGRATION_STATE_PRE_COPY_P2P;
     default:
         g_assert_not_reached();
     }
 }
 
-static void vfio_migration_send_event(VFIODevice *vbasedev,
-                                      enum vfio_device_mig_state state,
-                                      bool prepare)
+static void vfio_migration_send_event(VFIODevice *vbasedev)
 {
+    VFIOMigration *migration = vbasedev->migration;
     DeviceState *dev = vbasedev->dev;
     g_autofree char *qom_path = NULL;
     Object *obj;
@@ -108,8 +106,8 @@ static void vfio_migration_send_event(VFIODevice *vbasedev,
     g_assert(obj);
     qom_path = object_get_canonical_path(obj);
 
-    qapi_event_send_vfio_migration(dev->id, qom_path,
-                                   mig_state_to_qapi_state(state, prepare));
+    qapi_event_send_vfio_migration(
+        dev->id, qom_path, mig_state_to_qapi_state(migration->device_state));
 }
 
 static void vfio_migration_set_device_state(VFIODevice *vbasedev,
@@ -121,7 +119,7 @@ static void vfio_migration_set_device_state(VFIODevice *vbasedev,
                                           mig_state_to_str(state));
 
     migration->device_state = state;
-    vfio_migration_send_event(vbasedev, state, false);
+    vfio_migration_send_event(vbasedev);
 }
 
 int vfio_migration_set_state(VFIODevice *vbasedev,
@@ -146,16 +144,6 @@ int vfio_migration_set_state(VFIODevice *vbasedev,
 
     if (new_state == migration->device_state) {
         return 0;
-    }
-
-    /*
-     * Send a prepare event before initiating the PRE_COPY_P2P transition to
-     * ensure timely event delivery regardless of how long the state transition
-     * takes.
-     */
-    if (new_state == VFIO_DEVICE_STATE_PRE_COPY_P2P) {
-        vfio_migration_send_event(vbasedev, VFIO_DEVICE_STATE_PRE_COPY_P2P,
-                                  true);
     }
 
     feature->argsz = sizeof(buf);
@@ -929,10 +917,10 @@ static int vfio_migration_state_notifier(NotifierWithReturn *notifier,
 
     trace_vfio_migration_state_notifier(vbasedev->name, e->type);
 
-    if (e->type == MIG_EVENT_FAILED) {
+    if (e->type == MIG_EVENT_PRECOPY_FAILED) {
         /*
          * MigrationNotifyFunc may not return an error code and an Error
-         * object for MIG_EVENT_FAILED. Hence, report the error
+         * object for MIG_EVENT_PRECOPY_FAILED. Hence, report the error
          * locally and ignore the errp argument.
          */
         ret = vfio_migration_set_state_or_reset(vbasedev,

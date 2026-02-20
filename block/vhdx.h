@@ -392,6 +392,8 @@ typedef struct BDRVVHDXState {
     VHDXParentLocatorHeader parent_header;
     VHDXParentLocatorEntry *parent_entries;
 
+    char *parent_data_file_name;    /* backing file path from parent locator */
+
     Error *migration_blocker;
 
     bool log_replayed_on_open;
@@ -449,6 +451,10 @@ void vhdx_metadata_header_le_import(VHDXMetadataTableHeader *hdr);
 void vhdx_metadata_header_le_export(VHDXMetadataTableHeader *hdr);
 void vhdx_metadata_entry_le_import(VHDXMetadataTableEntry *e);
 void vhdx_metadata_entry_le_export(VHDXMetadataTableEntry *e);
+void vhdx_parent_locator_header_le_import(VHDXParentLocatorHeader *h);
+void vhdx_parent_locator_header_le_export(VHDXParentLocatorHeader *h);
+void vhdx_parent_locator_entry_le_import(VHDXParentLocatorEntry *e);
+void vhdx_parent_locator_entry_le_export(VHDXParentLocatorEntry *e);
 
 int GRAPH_RDLOCK
 vhdx_user_visible_write(BlockDriverState *bs, BDRVVHDXState *s);

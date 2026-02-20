@@ -34,7 +34,10 @@
 #include "chardev/char-fd.h"
 #endif
 
-static bool file_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+static void qmp_chardev_open_file(Chardev *chr,
+                                  ChardevBackend *backend,
+                                  bool *be_opened,
+                                  Error **errp)
 {
     ChardevFile *file = backend->u.file.data;
 #ifdef _WIN32
@@ -44,7 +47,7 @@ static bool file_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
 
     if (file->in) {
         error_setg(errp, "input file not supported");
-        return false;
+        return;
     }
 
     if (file->has_append && file->append) {
@@ -61,7 +64,7 @@ static bool file_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
                      FILE_ATTRIBUTE_NORMAL, NULL);
     if (out == INVALID_HANDLE_VALUE) {
         error_setg(errp, "open %s failed", file->out);
-        return false;
+        return;
     }
 
     win_chr_set_file(chr, out, false);
@@ -77,7 +80,7 @@ static bool file_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
 
     out = qmp_chardev_open_file_source(file->out, flags, errp);
     if (out < 0) {
-        return false;
+        return;
     }
 
     if (file->in) {
@@ -85,7 +88,7 @@ static bool file_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
         in = qmp_chardev_open_file_source(file->in, flags, errp);
         if (in < 0) {
             qemu_close(out);
-            return false;
+            return;
         }
     }
 
@@ -94,16 +97,13 @@ static bool file_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
         if (in >= 0) {
             qemu_close(in);
         }
-        return false;
+        return;
     }
 #endif
-
-    qemu_chr_be_event(chr, CHR_EVENT_OPENED);
-    return true;
 }
 
-static void file_chr_parse(QemuOpts *opts, ChardevBackend *backend,
-                           Error **errp)
+static void qemu_chr_parse_file_out(QemuOpts *opts, ChardevBackend *backend,
+                                    Error **errp)
 {
     const char *path = qemu_opt_get(opts, "path");
     const char *inpath = qemu_opt_get(opts, "input-path");
@@ -133,8 +133,8 @@ static void char_file_class_init(ObjectClass *oc, const void *data)
 {
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    cc->chr_parse = file_chr_parse;
-    cc->chr_open = file_chr_open;
+    cc->parse = qemu_chr_parse_file_out;
+    cc->open = qmp_chardev_open_file;
 }
 
 static const TypeInfo char_file_type_info = {

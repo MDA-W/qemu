@@ -215,7 +215,7 @@ static void char_spice_finalize(Object *obj)
     g_free((char *)s->sin.portname);
 }
 
-static void spice_vmc_chr_set_fe_open(struct Chardev *chr, int fe_open)
+static void spice_vmc_set_fe_open(struct Chardev *chr, int fe_open)
 {
     SpiceChardev *s = SPICE_CHARDEV(chr);
     if (fe_open) {
@@ -225,7 +225,7 @@ static void spice_vmc_chr_set_fe_open(struct Chardev *chr, int fe_open)
     }
 }
 
-static void spice_port_chr_set_fe_open(struct Chardev *chr, int fe_open)
+static void spice_port_set_fe_open(struct Chardev *chr, int fe_open)
 {
     SpiceChardev *s = SPICE_CHARDEV(chr);
 
@@ -251,8 +251,10 @@ static void chr_open(Chardev *chr, const char *subtype)
     s->sin.subtype = g_strdup(subtype);
 }
 
-static bool spice_vmc_chr_open(Chardev *chr, ChardevBackend *backend,
-                               Error **errp)
+static void qemu_chr_open_spice_vmc(Chardev *chr,
+                                    ChardevBackend *backend,
+                                    bool *be_opened,
+                                    Error **errp)
 {
     ChardevSpiceChannel *spicevmc = backend->u.spicevmc.data;
     const char *type = spicevmc->type;
@@ -272,15 +274,23 @@ static bool spice_vmc_chr_open(Chardev *chr, ChardevBackend *backend,
                           subtypes);
 
         g_free(subtypes);
-        return false;
+        return;
     }
 
+    *be_opened = false;
+#if SPICE_SERVER_VERSION < 0x000e02
+    /* Spice < 0.14.2 doesn't explicitly open smartcard chardev */
+    if (strcmp(type, "smartcard") == 0) {
+        *be_opened = true;
+    }
+#endif
     chr_open(chr, type);
-    return true;
 }
 
-static bool spice_port_chr_open(Chardev *chr, ChardevBackend *backend,
-                                Error **errp)
+static void qemu_chr_open_spice_port(Chardev *chr,
+                                     ChardevBackend *backend,
+                                     bool *be_opened,
+                                     Error **errp)
 {
     ChardevSpicePort *spiceport = backend->u.spiceport.data;
     const char *name = spiceport->fqdn;
@@ -288,25 +298,25 @@ static bool spice_port_chr_open(Chardev *chr, ChardevBackend *backend,
 
     if (name == NULL) {
         error_setg(errp, "missing name parameter");
-        return false;
+        return;
     }
 
     if (!using_spice) {
         error_setg(errp, "spice not enabled");
-        return false;
+        return;
     }
 
     chr_open(chr, "port");
 
+    *be_opened = false;
     s = SPICE_CHARDEV(chr);
     s->sin.portname = g_strdup(name);
 
     vmc_register_interface(s);
-    return true;
 }
 
-static void spice_vmc_chr_parse(QemuOpts *opts, ChardevBackend *backend,
-                                Error **errp)
+static void qemu_chr_parse_spice_vmc(QemuOpts *opts, ChardevBackend *backend,
+                                     Error **errp)
 {
     const char *name = qemu_opt_get(opts, "name");
     ChardevSpiceChannel *spicevmc;
@@ -321,8 +331,8 @@ static void spice_vmc_chr_parse(QemuOpts *opts, ChardevBackend *backend,
     spicevmc->type = g_strdup(name);
 }
 
-static void spice_port_chr_parse(QemuOpts *opts, ChardevBackend *backend,
-                                 Error **errp)
+static void qemu_chr_parse_spice_port(QemuOpts *opts, ChardevBackend *backend,
+                                      Error **errp)
 {
     const char *name = qemu_opt_get(opts, "name");
     ChardevSpicePort *spiceport;
@@ -360,9 +370,9 @@ static void char_spicevmc_class_init(ObjectClass *oc, const void *data)
 {
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    cc->chr_parse = spice_vmc_chr_parse;
-    cc->chr_open = spice_vmc_chr_open;
-    cc->chr_set_fe_open = spice_vmc_chr_set_fe_open;
+    cc->parse = qemu_chr_parse_spice_vmc;
+    cc->open = qemu_chr_open_spice_vmc;
+    cc->chr_set_fe_open = spice_vmc_set_fe_open;
 }
 
 static const TypeInfo char_spicevmc_type_info = {
@@ -376,9 +386,9 @@ static void char_spiceport_class_init(ObjectClass *oc, const void *data)
 {
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    cc->chr_parse = spice_port_chr_parse;
-    cc->chr_open = spice_port_chr_open;
-    cc->chr_set_fe_open = spice_port_chr_set_fe_open;
+    cc->parse = qemu_chr_parse_spice_port;
+    cc->open = qemu_chr_open_spice_port;
+    cc->chr_set_fe_open = spice_port_set_fe_open;
 }
 
 static const TypeInfo char_spiceport_type_info = {

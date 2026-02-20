@@ -49,7 +49,8 @@ struct VCChardev {
 
 struct VCChardevClass {
     ChardevClass parent;
-    bool (*parent_init)(Chardev *chr, ChardevBackend *backend, Error **errp);
+    void (*parent_open)(Chardev *chr, ChardevBackend *backend,
+                        bool *be_opened, Error **errp);
 };
 
 #define TYPE_CHARDEV_VC "chardev-vc"
@@ -66,12 +67,14 @@ chr_spice_backend_new(void)
     return be;
 }
 
-static bool vc_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+static void vc_chr_open(Chardev *chr,
+                        ChardevBackend *backend,
+                        bool *be_opened,
+                        Error **errp)
 {
     VCChardevClass *vc = CHARDEV_VC_GET_CLASS(chr);
     ChardevBackend *be;
     const char *fqdn = NULL;
-    bool ok;
 
     if (strstart(chr->label, "serial", NULL)) {
         fqdn = "org.qemu.console.serial.0";
@@ -84,9 +87,8 @@ static bool vc_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
     be = chr_spice_backend_new();
     be->u.spiceport.data->fqdn = fqdn ?
         g_strdup(fqdn) : g_strdup_printf("org.qemu.console.%s", chr->label);
-    ok = vc->parent_init(chr, be, errp);
+    vc->parent_open(chr, be, be_opened, errp);
     qapi_free_ChardevBackend(be);
-    return ok;
 }
 
 static void vc_chr_set_echo(Chardev *chr, bool echo)
@@ -104,10 +106,10 @@ static void char_vc_class_init(ObjectClass *oc, const void *data)
     VCChardevClass *vc = CHARDEV_VC_CLASS(oc);
     ChardevClass *cc = CHARDEV_CLASS(oc);
 
-    vc->parent_init = cc->chr_open;
+    vc->parent_open = cc->open;
 
-    cc->chr_parse = vc_chr_parse;
-    cc->chr_open = vc_chr_open;
+    cc->parse = vc_chr_parse;
+    cc->open = vc_chr_open;
     cc->chr_set_echo = vc_chr_set_echo;
 }
 

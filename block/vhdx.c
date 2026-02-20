@@ -25,6 +25,7 @@
 #include "qemu/crc32c.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
+#include "qemu/cutils.h"
 #include "qemu/memalign.h"
 #include "vhdx.h"
 #include "migration/blocker.h"
@@ -42,7 +43,7 @@
 typedef enum VHDXImageType {
     VHDX_TYPE_DYNAMIC = 0,
     VHDX_TYPE_FIXED,
-    VHDX_TYPE_DIFFERENCING,   /* Currently unsupported */
+    VHDX_TYPE_DIFFERENCING,
 } VHDXImageType;
 
 static QemuOptsList vhdx_create_opts;
@@ -109,8 +110,7 @@ static const MSGUID logical_sector_guid = { .data1 = 0x8141bf1d,
 /* Each parent type must have a valid GUID; this is for parent images
  * of type 'VHDX'.  If we were to allow e.g. a QCOW2 parent, we would
  * need to make up our own QCOW2 GUID type */
-static const MSGUID parent_vhdx_guid __attribute__((unused))
-                                     = { .data1 = 0xb04aefb7,
+static const MSGUID parent_vhdx_guid = { .data1 = 0xb04aefb7,
                                          .data2 = 0xd19e,
                                          .data3 = 0x4a81,
                                          .data4 = { 0xb7, 0x89, 0x25, 0xb8,
@@ -620,6 +620,159 @@ fail:
 
 
 
+/*
+ * Parse the parent locator metadata for a differencing VHDX file.
+ * Extracts the parent (backing) file path from UTF-16 LE key-value pairs.
+ *
+ * The parent locator metadata contains:
+ *   - A VHDXParentLocatorHeader with locator type GUID and entry count
+ *   - key_value_count VHDXParentLocatorEntry structures
+ *   - UTF-16 LE key and value strings at specified offsets
+ *
+ * Standard keys: "relative_path", "absolute_win32_path", "volume_path",
+ *                "parent_linkage", "parent_linkage2"
+ */
+static int GRAPH_RDLOCK
+vhdx_parse_parent_locator(BlockDriverState *bs, BDRVVHDXState *s)
+{
+    int ret;
+    uint64_t md_offset;
+    uint32_t i;
+    char *relative_path = NULL;
+    char *absolute_path = NULL;
+
+    md_offset = s->metadata_entries.parent_locator_entry.offset
+                + s->metadata_rt.file_offset;
+
+    /* Read the parent locator header */
+    ret = bdrv_pread(bs->file, md_offset, sizeof(s->parent_header),
+                     &s->parent_header, 0);
+    if (ret < 0) {
+        return ret;
+    }
+
+    vhdx_parent_locator_header_le_import(&s->parent_header);
+
+    /* Validate locator type GUID */
+    if (!guid_eq(s->parent_header.locator_type, parent_vhdx_guid)) {
+        error_report("VHDX: unsupported parent locator type");
+        return -ENOTSUP;
+    }
+
+    if (s->parent_header.key_value_count == 0) {
+        error_report("VHDX: parent locator has no entries");
+        return -EINVAL;
+    }
+
+    /* Read parent locator entries */
+    s->parent_entries = g_new0(VHDXParentLocatorEntry,
+                               s->parent_header.key_value_count);
+
+    ret = bdrv_pread(bs->file, md_offset + sizeof(s->parent_header),
+                     s->parent_header.key_value_count * sizeof(VHDXParentLocatorEntry),
+                     s->parent_entries, 0);
+    if (ret < 0) {
+        goto fail;
+    }
+
+    for (i = 0; i < s->parent_header.key_value_count; i++) {
+        vhdx_parent_locator_entry_le_import(&s->parent_entries[i]);
+    }
+
+    /* Extract key-value strings from metadata */
+    for (i = 0; i < s->parent_header.key_value_count; i++) {
+        VHDXParentLocatorEntry *e = &s->parent_entries[i];
+        g_autofree uint16_t *key_utf16 = NULL;
+        g_autofree uint16_t *val_utf16 = NULL;
+        g_autofree char *key_utf8 = NULL;
+        char *val_utf8 = NULL;
+        int key_len16, val_len16, j;
+
+        if (e->key_length == 0 || e->value_length == 0) {
+            continue;
+        }
+
+        /* Read key string (UTF-16 LE) */
+        key_utf16 = g_malloc(e->key_length);
+        ret = bdrv_pread(bs->file, md_offset + e->key_offset,
+                         e->key_length, key_utf16, 0);
+        if (ret < 0) {
+            goto fail;
+        }
+
+        /* Convert from little-endian to host byte order */
+        key_len16 = e->key_length / sizeof(uint16_t);
+        for (j = 0; j < key_len16; j++) {
+            key_utf16[j] = le16_to_cpu(key_utf16[j]);
+        }
+
+        key_utf8 = g_utf16_to_utf8(key_utf16, key_len16, NULL, NULL, NULL);
+        if (!key_utf8) {
+            continue;
+        }
+
+        /* Read value string (UTF-16 LE) */
+        val_utf16 = g_malloc(e->value_length);
+        ret = bdrv_pread(bs->file, md_offset + e->value_offset,
+                         e->value_length, val_utf16, 0);
+        if (ret < 0) {
+            goto fail;
+        }
+
+        val_len16 = e->value_length / sizeof(uint16_t);
+        for (j = 0; j < val_len16; j++) {
+            val_utf16[j] = le16_to_cpu(val_utf16[j]);
+        }
+
+        val_utf8 = g_utf16_to_utf8(val_utf16, val_len16, NULL, NULL, NULL);
+        if (!val_utf8) {
+            continue;
+        }
+
+        if (strcmp(key_utf8, "relative_path") == 0) {
+            g_free(relative_path);
+            relative_path = val_utf8;
+        } else if (strcmp(key_utf8, "absolute_win32_path") == 0) {
+            g_free(absolute_path);
+            absolute_path = val_utf8;
+        } else {
+            g_free(val_utf8);
+        }
+    }
+
+    /* Prefer relative_path, fall back to absolute_win32_path */
+    if (relative_path) {
+        s->parent_data_file_name = relative_path;
+        relative_path = NULL;
+    } else if (absolute_path) {
+        s->parent_data_file_name = absolute_path;
+        absolute_path = NULL;
+    } else {
+        error_report("VHDX: no usable parent path found in parent locator");
+        ret = -ENOTSUP;
+        goto fail;
+    }
+
+    /* Convert Windows-style backslashes to forward slashes */
+    for (char *p = s->parent_data_file_name; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+
+    g_free(relative_path);
+    g_free(absolute_path);
+    return 0;
+
+fail:
+    g_free(relative_path);
+    g_free(absolute_path);
+    g_free(s->parent_entries);
+    s->parent_entries = NULL;
+    return ret;
+}
+
+
 /* Metadata initial parser
  *
  * This loads all the metadata entry fields.  This may cause additional
@@ -745,7 +898,7 @@ vhdx_parse_metadata(BlockDriverState *bs, BDRVVHDXState *s)
         }
     }
 
-    if (s->metadata_entries.present != META_ALL_PRESENT) {
+    if ((s->metadata_entries.present & META_ALL_PRESENT) != META_ALL_PRESENT) {
         ret = -ENOTSUP;
         goto exit;
     }
@@ -772,9 +925,10 @@ vhdx_parse_metadata(BlockDriverState *bs, BDRVVHDXState *s)
     /* The parent locator required iff the file parameters has_parent set */
     if (s->params.data_bits & VHDX_PARAMS_HAS_PARENT) {
         if (s->metadata_entries.present & META_PARENT_LOCATOR_PRESENT) {
-            /* TODO: parse  parent locator fields */
-            ret = -ENOTSUP; /* temp, until differencing files are supported */
-            goto exit;
+            ret = vhdx_parse_parent_locator(bs, s);
+            if (ret < 0) {
+                goto exit;
+            }
         } else {
             /* if has_parent is set, but there is not parent locator present,
              * then that is an invalid combination */
@@ -903,20 +1057,32 @@ vhdx_check_bat_entries(BlockDriverState *bs, int *errcnt)
     }
 
     for (i = 0; i < s->bat_entries; i++) {
-        if ((s->bat[i] & VHDX_BAT_STATE_BIT_MASK) ==
-            PAYLOAD_BLOCK_FULLY_PRESENT) {
+        int entry_state = s->bat[i] & VHDX_BAT_STATE_BIT_MASK;
+        bool is_sb_entry = payblocks == 0;
+
+        if (entry_state == PAYLOAD_BLOCK_FULLY_PRESENT ||
+            entry_state == PAYLOAD_BLOCK_PARTIALLY_PRESENT ||
+            (is_sb_entry && entry_state == SB_BLOCK_PRESENT)) {
             uint64_t offset = s->bat[i] & VHDX_BAT_FILE_OFF_MASK;
-            /*
-             * Allow that the last block exists only partially. The VHDX spec
-             * states that the image file can only grow in blocksize increments,
-             * but QEMU created images with partial last blocks in the past.
-             */
-            uint32_t block_length = MIN(s->block_size,
-                bs->total_sectors * BDRV_SECTOR_SIZE - i * s->block_size);
+            uint64_t block_length;
+
+            if (is_sb_entry) {
+                block_length = 1 * MiB;
+            } else {
+                /*
+                 * Allow that the last block exists only partially.
+                 * The VHDX spec states that the image file can only
+                 * grow in blocksize increments, but QEMU created
+                 * images with partial last blocks in the past.
+                 */
+                block_length = MIN(s->block_size,
+                    bs->total_sectors * BDRV_SECTOR_SIZE
+                    - (i - (i / (s->chunk_ratio + 1))) * s->block_size);
+            }
             /*
              * Check for BAT entry overflow.
              */
-            if (offset > INT64_MAX - s->block_size) {
+            if (offset > INT64_MAX - block_length) {
                 error_report("VHDX BAT entry %" PRIu64 " offset overflow.", i);
                 ret = -EINVAL;
                 if (!errcnt) {
@@ -925,7 +1091,7 @@ vhdx_check_bat_entries(BlockDriverState *bs, int *errcnt)
                 (*errcnt)++;
             }
             /*
-             * Check if fully allocated BAT entries do not reside after
+             * Check if allocated BAT entries do not reside after
              * end of the image file.
              */
             if (offset >= image_file_size) {
@@ -954,8 +1120,7 @@ vhdx_check_bat_entries(BlockDriverState *bs, int *errcnt)
              * verify populated BAT field file offsets against
              * region table and log entries
              */
-            if (payblocks--) {
-                /* payload bat entries */
+            if (!is_sb_entry) {
                 int ret2;
                 ret2 = vhdx_region_check(s, offset, s->block_size);
                 if (ret2 < 0) {
@@ -965,13 +1130,13 @@ vhdx_check_bat_entries(BlockDriverState *bs, int *errcnt)
                     }
                     (*errcnt)++;
                 }
-            } else {
-                payblocks = s->chunk_ratio;
-                /*
-                 * Once differencing files are supported, verify sector bitmap
-                 * blocks here
-                 */
             }
+        }
+
+        if (is_sb_entry) {
+            payblocks = s->chunk_ratio;
+        } else {
+            payblocks--;
         }
     }
 
@@ -989,6 +1154,8 @@ static void vhdx_close(BlockDriverState *bs)
     s->bat = NULL;
     qemu_vfree(s->parent_entries);
     s->parent_entries = NULL;
+    g_free(s->parent_data_file_name);
+    s->parent_data_file_name = NULL;
     migrate_del_blocker(&s->migration_blocker);
     qemu_vfree(s->log.hdr);
     s->log.hdr = NULL;
@@ -1105,7 +1272,19 @@ static int vhdx_open(BlockDriverState *bs, QDict *options, int flags,
         goto fail;
     }
 
-    /* TODO: differencing files */
+    /* Set up backing file for differencing images */
+    if (s->params.data_bits & VHDX_PARAMS_HAS_PARENT) {
+        if (s->parent_data_file_name) {
+            pstrcpy(bs->backing_file, sizeof(bs->backing_file),
+                    s->parent_data_file_name);
+            pstrcpy(bs->auto_backing_file, sizeof(bs->auto_backing_file),
+                    s->parent_data_file_name);
+        } else {
+            error_setg(errp, "VHDX differencing image has no parent path");
+            ret = -EINVAL;
+            goto fail;
+        }
+    }
 
     return 0;
 fail:
@@ -1178,6 +1357,152 @@ vhdx_co_get_info(BlockDriverState *bs, BlockDriverInfo *bdi)
 }
 
 
+/*
+ * Calculate sector bitmap BAT index and byte offsets for a given data block.
+ *
+ * The BAT interleaves chunk_ratio payload entries followed by 1 sector bitmap
+ * entry. Each data block has sectors_per_block bits in its sector bitmap.
+ */
+static void vhdx_sb_info(BDRVVHDXState *s, uint32_t data_block_idx,
+                          uint32_t *sb_bat_idx,
+                          uint32_t *bitmap_byte_offset,
+                          uint32_t *bitmap_byte_count)
+{
+    uint32_t block_in_chunk = data_block_idx % s->chunk_ratio;
+
+    *sb_bat_idx = (data_block_idx / s->chunk_ratio) * (s->chunk_ratio + 1)
+                  + s->chunk_ratio;
+    *bitmap_byte_offset = (block_in_chunk * s->sectors_per_block) / 8;
+    *bitmap_byte_count = s->sectors_per_block / 8;
+}
+
+
+/*
+ * Read sectors from a PARTIALLY_PRESENT block in a differencing VHDX.
+ *
+ * The sector bitmap indicates which sectors are present locally (bit=1)
+ * and which must be read from the parent/backing file (bit=0).
+ * The sector bitmap BAT entry is located after every chunk_ratio payload
+ * entries in the BAT.
+ *
+ * Caller must hold s->lock. The lock is released during I/O.
+ */
+static int coroutine_fn GRAPH_RDLOCK
+vhdx_co_readv_partially_present(BlockDriverState *bs, BDRVVHDXState *s,
+                                int64_t sector_num, VHDXSectorInfo *sinfo,
+                                QEMUIOVector *qiov)
+{
+    int ret = 0;
+    uint64_t sb_bat_entry;
+    uint64_t sb_file_offset;
+    uint32_t data_block_idx;
+    uint32_t sb_bat_idx;
+    uint32_t bitmap_byte_offset;
+    uint32_t bitmap_byte_count;
+    uint32_t sector_in_block;
+    uint32_t sectors_remaining;
+    uint64_t qiov_offset = 0;
+    g_autofree uint8_t *sector_bitmap = NULL;
+
+    if (!bs->backing) {
+        return -EIO;
+    }
+
+    data_block_idx = sector_num >> s->sectors_per_block_bits;
+    vhdx_sb_info(s, data_block_idx, &sb_bat_idx,
+                 &bitmap_byte_offset, &bitmap_byte_count);
+
+    if (sb_bat_idx >= s->bat_entries) {
+        return -EIO;
+    }
+
+    sb_bat_entry = s->bat[sb_bat_idx];
+
+    if ((sb_bat_entry & VHDX_BAT_STATE_BIT_MASK) != SB_BLOCK_PRESENT) {
+        /* Sector bitmap not present: all sectors come from parent */
+        qemu_co_mutex_unlock(&s->lock);
+        ret = bdrv_co_preadv(bs->backing,
+                             sector_num << s->logical_sector_size_bits,
+                             sinfo->bytes_avail, qiov, 0);
+        qemu_co_mutex_lock(&s->lock);
+        return ret;
+    }
+
+    sb_file_offset = sb_bat_entry & VHDX_BAT_FILE_OFF_MASK;
+
+    /* Read the sector bitmap for this block */
+    sector_bitmap = g_malloc(bitmap_byte_count);
+
+    qemu_co_mutex_unlock(&s->lock);
+    ret = bdrv_co_pread(bs->file, sb_file_offset + bitmap_byte_offset,
+                        bitmap_byte_count, sector_bitmap, 0);
+    qemu_co_mutex_lock(&s->lock);
+    if (ret < 0) {
+        return ret;
+    }
+
+    /*
+     * Process sectors using the bitmap.
+     * Batch consecutive sectors from the same source for efficiency.
+     */
+    sector_in_block = sector_num - ((uint64_t)data_block_idx
+                                    << s->sectors_per_block_bits);
+    sectors_remaining = sinfo->sectors_avail;
+
+    while (sectors_remaining > 0) {
+        uint32_t bit_idx = sector_in_block;
+        bool is_local = (sector_bitmap[bit_idx / 8] >> (bit_idx % 8)) & 1;
+        uint32_t run_sectors = 1;
+
+        /* Find a run of consecutive sectors from the same source */
+        while (run_sectors < sectors_remaining) {
+            uint32_t next_bit = bit_idx + run_sectors;
+            bool next_local = (sector_bitmap[next_bit / 8]
+                               >> (next_bit % 8)) & 1;
+            if (next_local != is_local) {
+                break;
+            }
+            run_sectors++;
+        }
+
+        uint64_t run_bytes = (uint64_t)run_sectors
+                             << s->logical_sector_size_bits;
+        QEMUIOVector run_qiov;
+        qemu_iovec_init(&run_qiov, qiov->niov);
+        qemu_iovec_concat(&run_qiov, qiov, qiov_offset, run_bytes);
+
+        qemu_co_mutex_unlock(&s->lock);
+        if (is_local) {
+            /* Read from this image */
+            uint64_t offset = (sinfo->file_offset - sinfo->block_offset)
+                              + ((uint64_t)sector_in_block
+                                 << s->logical_sector_size_bits);
+            ret = bdrv_co_preadv(bs->file, offset, run_bytes, &run_qiov, 0);
+        } else {
+            /* Read from parent */
+            uint64_t offset = ((uint64_t)data_block_idx << s->block_size_bits)
+                              + ((uint64_t)sector_in_block
+                                 << s->logical_sector_size_bits);
+            ret = bdrv_co_preadv(bs->backing, offset, run_bytes,
+                                 &run_qiov, 0);
+        }
+        qemu_co_mutex_lock(&s->lock);
+
+        qemu_iovec_destroy(&run_qiov);
+
+        if (ret < 0) {
+            return ret;
+        }
+
+        sector_in_block += run_sectors;
+        sectors_remaining -= run_sectors;
+        qiov_offset += run_bytes;
+    }
+
+    return 0;
+}
+
+
 static int coroutine_fn GRAPH_RDLOCK
 vhdx_co_readv(BlockDriverState *bs, int64_t sector_num, int nb_sectors,
               QEMUIOVector *qiov)
@@ -1193,50 +1518,59 @@ vhdx_co_readv(BlockDriverState *bs, int64_t sector_num, int nb_sectors,
     qemu_co_mutex_lock(&s->lock);
 
     while (nb_sectors > 0) {
-        /* We are a differencing file, so we need to inspect the sector bitmap
-         * to see if we have the data or not */
-        if (s->params.data_bits & VHDX_PARAMS_HAS_PARENT) {
-            /* not supported yet */
-            ret = -ENOTSUP;
-            goto exit;
-        } else {
-            vhdx_block_translate(s, sector_num, nb_sectors, &sinfo);
+        vhdx_block_translate(s, sector_num, nb_sectors, &sinfo);
 
-            qemu_iovec_reset(&hd_qiov);
-            qemu_iovec_concat(&hd_qiov, qiov,  bytes_done, sinfo.bytes_avail);
+        qemu_iovec_reset(&hd_qiov);
+        qemu_iovec_concat(&hd_qiov, qiov, bytes_done, sinfo.bytes_avail);
 
-            /* check the payload block state */
-            switch (s->bat[sinfo.bat_idx] & VHDX_BAT_STATE_BIT_MASK) {
-            case PAYLOAD_BLOCK_NOT_PRESENT: /* fall through */
-            case PAYLOAD_BLOCK_UNDEFINED:
-            case PAYLOAD_BLOCK_UNMAPPED:
-            case PAYLOAD_BLOCK_UNMAPPED_v095:
-            case PAYLOAD_BLOCK_ZERO:
-                /* return zero */
-                qemu_iovec_memset(&hd_qiov, 0, 0, sinfo.bytes_avail);
-                break;
-            case PAYLOAD_BLOCK_FULLY_PRESENT:
+        /* check the payload block state */
+        switch (s->bat[sinfo.bat_idx] & VHDX_BAT_STATE_BIT_MASK) {
+        case PAYLOAD_BLOCK_NOT_PRESENT:
+        case PAYLOAD_BLOCK_UNDEFINED:
+        case PAYLOAD_BLOCK_UNMAPPED:
+        case PAYLOAD_BLOCK_UNMAPPED_v095:
+            /* Differencing: read from parent. Otherwise: return zeros. */
+            if (bs->backing) {
                 qemu_co_mutex_unlock(&s->lock);
-                ret = bdrv_co_preadv(bs->file, sinfo.file_offset,
-                                     sinfo.sectors_avail * BDRV_SECTOR_SIZE,
-                                     &hd_qiov, 0);
+                ret = bdrv_co_preadv(bs->backing,
+                                     sector_num << s->logical_sector_size_bits,
+                                     sinfo.bytes_avail, &hd_qiov, 0);
                 qemu_co_mutex_lock(&s->lock);
                 if (ret < 0) {
                     goto exit;
                 }
-                break;
-            case PAYLOAD_BLOCK_PARTIALLY_PRESENT:
-                /* we don't yet support difference files, fall through
-                 * to error */
-            default:
-                ret = -EIO;
-                goto exit;
-                break;
+            } else {
+                qemu_iovec_memset(&hd_qiov, 0, 0, sinfo.bytes_avail);
             }
-            nb_sectors -= sinfo.sectors_avail;
-            sector_num += sinfo.sectors_avail;
-            bytes_done += sinfo.bytes_avail;
+            break;
+        case PAYLOAD_BLOCK_ZERO:
+            /* Always return zeros, even for differencing disks */
+            qemu_iovec_memset(&hd_qiov, 0, 0, sinfo.bytes_avail);
+            break;
+        case PAYLOAD_BLOCK_FULLY_PRESENT:
+            qemu_co_mutex_unlock(&s->lock);
+            ret = bdrv_co_preadv(bs->file, sinfo.file_offset,
+                                 sinfo.sectors_avail * BDRV_SECTOR_SIZE,
+                                 &hd_qiov, 0);
+            qemu_co_mutex_lock(&s->lock);
+            if (ret < 0) {
+                goto exit;
+            }
+            break;
+        case PAYLOAD_BLOCK_PARTIALLY_PRESENT:
+            ret = vhdx_co_readv_partially_present(bs, s, sector_num,
+                                                  &sinfo, &hd_qiov);
+            if (ret < 0) {
+                goto exit;
+            }
+            break;
+        default:
+            ret = -EIO;
+            goto exit;
         }
+        nb_sectors -= sinfo.sectors_avail;
+        sector_num += sinfo.sectors_avail;
+        bytes_done += sinfo.bytes_avail;
     }
     ret = 0;
 exit:
@@ -1288,6 +1622,80 @@ vhdx_allocate_block(BlockDriverState *bs, BDRVVHDXState *s,
 
     return bdrv_co_truncate(bs->file, *new_offset + s->block_size, false,
                             PREALLOC_MODE_OFF, 0, NULL);
+}
+
+/*
+ * Allocate a new 1 MB sector bitmap block at the end of the file.
+ * The block is zero-initialized (all bits 0 = all sectors from parent).
+ */
+static int coroutine_fn GRAPH_RDLOCK
+vhdx_allocate_sb_block(BlockDriverState *bs, BDRVVHDXState *s,
+                        uint64_t *new_offset)
+{
+    int64_t current_len;
+
+    current_len = bdrv_co_getlength(bs->file->bs);
+    if (current_len < 0) {
+        return current_len;
+    }
+
+    *new_offset = ROUND_UP(current_len, 1 * MiB);
+    if (*new_offset > INT64_MAX) {
+        return -EINVAL;
+    }
+
+    /* Try zero-guaranteed truncation first; fall back to plain truncate
+     * (POSIX guarantees extended regions read as zero via ftruncate). */
+    {
+        int ret = bdrv_co_truncate(bs->file, *new_offset + 1 * MiB, false,
+                                   PREALLOC_MODE_OFF, BDRV_REQ_ZERO_WRITE,
+                                   NULL);
+        if (ret != -ENOTSUP) {
+            return ret;
+        }
+    }
+    return bdrv_co_truncate(bs->file, *new_offset + 1 * MiB, false,
+                            PREALLOC_MODE_OFF, 0, NULL);
+}
+
+/*
+ * Update the sector bitmap to mark written sectors as present (bit=1).
+ *
+ * Reads the bitmap portion for the data block, sets bits for the written
+ * sector range, and writes it back. Caller must hold s->lock; lock is
+ * released during I/O.
+ */
+static int coroutine_fn GRAPH_RDLOCK
+vhdx_co_write_sector_bitmap(BlockDriverState *bs, BDRVVHDXState *s,
+                             uint64_t sb_file_offset,
+                             uint32_t bitmap_byte_offset,
+                             uint32_t bitmap_byte_count,
+                             uint32_t sector_in_block,
+                             uint32_t num_sectors)
+{
+    int ret;
+    g_autofree uint8_t *bitmap = g_malloc(bitmap_byte_count);
+
+    /* Read existing bitmap */
+    qemu_co_mutex_unlock(&s->lock);
+    ret = bdrv_co_pread(bs->file, sb_file_offset + bitmap_byte_offset,
+                        bitmap_byte_count, bitmap, 0);
+    if (ret < 0) {
+        qemu_co_mutex_lock(&s->lock);
+        return ret;
+    }
+
+    /* Set bits for written sectors */
+    for (uint32_t i = 0; i < num_sectors; i++) {
+        uint32_t bit = sector_in_block + i;
+        bitmap[bit / 8] |= (1 << (bit % 8));
+    }
+
+    /* Write updated bitmap */
+    ret = bdrv_co_pwrite(bs->file, sb_file_offset + bitmap_byte_offset,
+                         bitmap_byte_count, bitmap, 0);
+    qemu_co_mutex_lock(&s->lock);
+    return ret;
 }
 
 /*
@@ -1362,129 +1770,270 @@ vhdx_co_writev(BlockDriverState *bs, int64_t sector_num, int nb_sectors,
     while (nb_sectors > 0) {
         bool use_zero_buffers = false;
         bat_update = false;
-        if (s->params.data_bits & VHDX_PARAMS_HAS_PARENT) {
-            /* not supported yet */
-            ret = -ENOTSUP;
-            goto exit;
-        } else {
-            vhdx_block_translate(s, sector_num, nb_sectors, &sinfo);
-            sectors_to_write = sinfo.sectors_avail;
 
-            qemu_iovec_reset(&hd_qiov);
-            /* check the payload block state */
-            bat_state = s->bat[sinfo.bat_idx] & VHDX_BAT_STATE_BIT_MASK;
-            switch (bat_state) {
-            case PAYLOAD_BLOCK_ZERO:
-                /* in this case, we need to preserve zero writes for
-                 * data that is not part of this write, so we must pad
-                 * the rest of the buffer to zeroes */
-                use_zero_buffers = true;
-                /* fall through */
-            case PAYLOAD_BLOCK_NOT_PRESENT: /* fall through */
-            case PAYLOAD_BLOCK_UNMAPPED:
-            case PAYLOAD_BLOCK_UNMAPPED_v095:
-            case PAYLOAD_BLOCK_UNDEFINED:
+        vhdx_block_translate(s, sector_num, nb_sectors, &sinfo);
+        sectors_to_write = sinfo.sectors_avail;
+
+        qemu_iovec_reset(&hd_qiov);
+        /* check the payload block state */
+        bat_state = s->bat[sinfo.bat_idx] & VHDX_BAT_STATE_BIT_MASK;
+        switch (bat_state) {
+        case PAYLOAD_BLOCK_ZERO:
+            /* in this case, we need to preserve zero writes for
+             * data that is not part of this write, so we must pad
+             * the rest of the buffer to zeroes */
+            use_zero_buffers = true;
+            /* fall through */
+        case PAYLOAD_BLOCK_NOT_PRESENT: /* fall through */
+        case PAYLOAD_BLOCK_UNMAPPED:
+        case PAYLOAD_BLOCK_UNMAPPED_v095:
+        case PAYLOAD_BLOCK_UNDEFINED:
+            /*
+             * Differencing disk (except ZERO): use PARTIALLY_PRESENT
+             * with sector bitmap. Only the written sectors are stored;
+             * unwritten sectors are read from the parent.
+             */
+            if (!use_zero_buffers && bs->backing) {
+                uint32_t data_block_idx, sb_bat_idx_val;
+                uint32_t bm_byte_off, bm_byte_cnt;
+                uint64_t sb_bat_entry, sb_file_offset;
+                uint64_t data_block_offset;
+                bool need_zero = false;
+
                 bat_prior_offset = sinfo.file_offset;
+
+                /* 1. Allocate data block */
                 ret = vhdx_allocate_block(bs, s, &sinfo.file_offset,
-                                          &use_zero_buffers);
+                                          &need_zero);
                 if (ret < 0) {
                     goto exit;
                 }
-                /*
-                 * once we support differencing files, this may also be
-                 * partially present
-                 */
-                /* update block state to the newly specified state */
-                vhdx_update_bat_table_entry(bs, s, &sinfo, &bat_entry,
-                                            &bat_entry_offset,
-                                            PAYLOAD_BLOCK_FULLY_PRESENT);
-                bat_update = true;
-                /*
-                 * Since we just allocated a block, file_offset is the
-                 * beginning of the payload block. It needs to be the
-                 * write address, which includes the offset into the
-                 * block, unless the entire block needs to read as
-                 * zeroes but truncation was not able to provide them,
-                 * in which case we need to fill in the rest.
-                 */
-                if (!use_zero_buffers) {
-                    sinfo.file_offset += sinfo.block_offset;
+                data_block_offset = sinfo.file_offset;
+
+                /* 2. Ensure sector bitmap block exists */
+                data_block_idx = sector_num >> s->sectors_per_block_bits;
+                vhdx_sb_info(s, data_block_idx, &sb_bat_idx_val,
+                             &bm_byte_off, &bm_byte_cnt);
+
+                if (sb_bat_idx_val >= s->bat_entries) {
+                    ret = -EIO;
+                    goto exit;
+                }
+
+                sb_bat_entry = s->bat[sb_bat_idx_val];
+                if ((sb_bat_entry & VHDX_BAT_STATE_BIT_MASK)
+                    != SB_BLOCK_PRESENT) {
+                    uint64_t sb_bat_le;
+                    uint64_t sb_bat_off;
+
+                    ret = vhdx_allocate_sb_block(bs, s, &sb_file_offset);
+                    if (ret < 0) {
+                        goto exit;
+                    }
+                    /* Write SB BAT entry directly to file */
+                    s->bat[sb_bat_idx_val] = sb_file_offset
+                                             | SB_BLOCK_PRESENT;
+                    sb_bat_le = cpu_to_le64(s->bat[sb_bat_idx_val]);
+                    sb_bat_off = s->bat_offset
+                                 + sb_bat_idx_val * sizeof(VHDXBatEntry);
+                    qemu_co_mutex_unlock(&s->lock);
+                    ret = bdrv_co_pwrite(bs->file, sb_bat_off,
+                                         sizeof(VHDXBatEntry),
+                                         &sb_bat_le, 0);
+                    qemu_co_mutex_lock(&s->lock);
+                    if (ret < 0) {
+                        goto exit;
+                    }
                 } else {
-                    /* zero fill the front, if any */
-                    if (sinfo.block_offset) {
-                        iov1.iov_len = sinfo.block_offset;
-                        iov1.iov_base = qemu_blockalign(bs, iov1.iov_len);
-                        memset(iov1.iov_base, 0, iov1.iov_len);
-                        qemu_iovec_concat_iov(&hd_qiov, &iov1, 1, 0,
-                                              iov1.iov_len);
-                        sectors_to_write += iov1.iov_len >> BDRV_SECTOR_BITS;
-                    }
-
-                    /* our actual data */
-                    qemu_iovec_concat(&hd_qiov, qiov, bytes_done,
-                                      sinfo.bytes_avail);
-
-                    /* zero fill the back, if any */
-                    if ((sinfo.bytes_avail - sinfo.block_offset) <
-                         s->block_size) {
-                        iov2.iov_len = s->block_size -
-                                      (sinfo.bytes_avail + sinfo.block_offset);
-                        iov2.iov_base = qemu_blockalign(bs, iov2.iov_len);
-                        memset(iov2.iov_base, 0, iov2.iov_len);
-                        qemu_iovec_concat_iov(&hd_qiov, &iov2, 1, 0,
-                                              iov2.iov_len);
-                        sectors_to_write += iov2.iov_len >> BDRV_SECTOR_BITS;
-                    }
+                    sb_file_offset = sb_bat_entry & VHDX_BAT_FILE_OFF_MASK;
                 }
 
-                /* fall through */
-            case PAYLOAD_BLOCK_FULLY_PRESENT:
-                /* if the file offset address is in the header zone,
-                 * there is a problem */
-                if (sinfo.file_offset < (1 * MiB)) {
-                    ret = -EFAULT;
-                    goto error_bat_restore;
-                }
-
-                if (!use_zero_buffers) {
-                    qemu_iovec_concat(&hd_qiov, qiov,  bytes_done,
-                                      sinfo.bytes_avail);
-                }
-                /* block exists, so we can just overwrite it */
+                /* 3. Write only target sectors */
+                qemu_iovec_concat(&hd_qiov, qiov, bytes_done,
+                                  sinfo.bytes_avail);
                 qemu_co_mutex_unlock(&s->lock);
-                ret = bdrv_co_pwritev(bs->file, sinfo.file_offset,
-                                      sectors_to_write * BDRV_SECTOR_SIZE,
-                                      &hd_qiov, 0);
+                ret = bdrv_co_pwritev(bs->file,
+                                      data_block_offset + sinfo.block_offset,
+                                      sinfo.bytes_avail, &hd_qiov, 0);
                 qemu_co_mutex_lock(&s->lock);
                 if (ret < 0) {
-                    goto error_bat_restore;
+                    goto exit;
                 }
-                break;
-            case PAYLOAD_BLOCK_PARTIALLY_PRESENT:
-                /* we don't yet support difference files, fall through
-                 * to error */
-            default:
-                ret = -EIO;
-                goto exit;
+
+                /* 4. Update sector bitmap */
+                {
+                    uint32_t sector_in_block = sinfo.block_offset
+                                               >> s->logical_sector_size_bits;
+                    ret = vhdx_co_write_sector_bitmap(bs, s, sb_file_offset,
+                                                      bm_byte_off,
+                                                      bm_byte_cnt,
+                                                      sector_in_block,
+                                                      sinfo.sectors_avail);
+                }
+                if (ret < 0) {
+                    goto exit;
+                }
+
+                /* 5. Update data BAT to PARTIALLY_PRESENT */
+                vhdx_update_bat_table_entry(bs, s, &sinfo, &bat_entry,
+                                            &bat_entry_offset,
+                                            PAYLOAD_BLOCK_PARTIALLY_PRESENT);
+                bat_update = true;
                 break;
             }
+            /* Dynamic disk or ZERO: allocate full block and pad */
+            bat_prior_offset = sinfo.file_offset;
+            ret = vhdx_allocate_block(bs, s, &sinfo.file_offset,
+                                      &use_zero_buffers);
+            if (ret < 0) {
+                goto exit;
+            }
+            /* update block state to the newly specified state */
+            vhdx_update_bat_table_entry(bs, s, &sinfo, &bat_entry,
+                                        &bat_entry_offset,
+                                        PAYLOAD_BLOCK_FULLY_PRESENT);
+            bat_update = true;
+            /*
+             * Since we just allocated a block, file_offset is the
+             * beginning of the payload block. It needs to be the
+             * write address, which includes the offset into the
+             * block, unless the entire block needs to be padded.
+             */
+            if (!use_zero_buffers) {
+                sinfo.file_offset += sinfo.block_offset;
+            } else {
+                /* zero fill the front, if any */
+                if (sinfo.block_offset) {
+                    iov1.iov_len = sinfo.block_offset;
+                    iov1.iov_base = qemu_blockalign(bs, iov1.iov_len);
+                    memset(iov1.iov_base, 0, iov1.iov_len);
+                    qemu_iovec_concat_iov(&hd_qiov, &iov1, 1, 0,
+                                          iov1.iov_len);
+                    sectors_to_write += iov1.iov_len >> BDRV_SECTOR_BITS;
+                }
 
-            if (bat_update) {
-                /* this will update the BAT entry into the log journal, and
-                 * then flush the log journal out to disk */
-                ret =  vhdx_log_write_and_flush(bs, s, &bat_entry,
-                                                sizeof(VHDXBatEntry),
-                                                bat_entry_offset);
+                /* our actual data */
+                qemu_iovec_concat(&hd_qiov, qiov, bytes_done,
+                                  sinfo.bytes_avail);
+
+                /* zero fill the back, if any */
+                if ((sinfo.bytes_avail - sinfo.block_offset) <
+                     s->block_size) {
+                    iov2.iov_len = s->block_size -
+                                  (sinfo.bytes_avail + sinfo.block_offset);
+                    iov2.iov_base = qemu_blockalign(bs, iov2.iov_len);
+                    memset(iov2.iov_base, 0, iov2.iov_len);
+                    qemu_iovec_concat_iov(&hd_qiov, &iov2, 1, 0,
+                                          iov2.iov_len);
+                    sectors_to_write += iov2.iov_len >> BDRV_SECTOR_BITS;
+                }
+            }
+
+            /* fall through */
+        case PAYLOAD_BLOCK_FULLY_PRESENT:
+            /* if the file offset address is in the header zone,
+             * there is a problem */
+            if (sinfo.file_offset < (1 * MiB)) {
+                ret = -EFAULT;
+                goto error_bat_restore;
+            }
+
+            if (!use_zero_buffers) {
+                qemu_iovec_concat(&hd_qiov, qiov, bytes_done,
+                                  sinfo.bytes_avail);
+            }
+            /* block exists, so we can just overwrite it */
+            qemu_co_mutex_unlock(&s->lock);
+            ret = bdrv_co_pwritev(bs->file, sinfo.file_offset,
+                                  sectors_to_write * BDRV_SECTOR_SIZE,
+                                  &hd_qiov, 0);
+            qemu_co_mutex_lock(&s->lock);
+            if (ret < 0) {
+                goto error_bat_restore;
+            }
+            break;
+
+        case PAYLOAD_BLOCK_PARTIALLY_PRESENT:
+            /*
+             * Block already allocated with sector bitmap. Write only the
+             * target sectors and update the bitmap.
+             */
+            {
+                uint32_t data_block_idx, sb_bat_idx_val;
+                uint32_t bm_byte_off, bm_byte_cnt;
+                uint64_t sb_bat_entry, sb_file_offset;
+
+                /* sinfo.file_offset already includes block_offset */
+                if (sinfo.file_offset < (1 * MiB)) {
+                    ret = -EFAULT;
+                    goto exit;
+                }
+
+                /* 1. Write target sectors */
+                qemu_iovec_concat(&hd_qiov, qiov, bytes_done,
+                                  sinfo.bytes_avail);
+                qemu_co_mutex_unlock(&s->lock);
+                ret = bdrv_co_pwritev(bs->file, sinfo.file_offset,
+                                      sinfo.bytes_avail, &hd_qiov, 0);
+                if (ret < 0) {
+                    qemu_co_mutex_lock(&s->lock);
+                    goto exit;
+                }
+
+                /* 2. Flush to ensure data on disk before bitmap update */
+                ret = bdrv_co_flush(bs->file->bs);
+                qemu_co_mutex_lock(&s->lock);
+                if (ret < 0) {
+                    goto exit;
+                }
+
+                /* 3. Update sector bitmap */
+                data_block_idx = sector_num >> s->sectors_per_block_bits;
+                vhdx_sb_info(s, data_block_idx, &sb_bat_idx_val,
+                             &bm_byte_off, &bm_byte_cnt);
+
+                if (sb_bat_idx_val >= s->bat_entries) {
+                    ret = -EIO;
+                    goto exit;
+                }
+
+                sb_bat_entry = s->bat[sb_bat_idx_val];
+                sb_file_offset = sb_bat_entry & VHDX_BAT_FILE_OFF_MASK;
+                {
+                    uint32_t sector_in_block = sinfo.block_offset
+                                               >> s->logical_sector_size_bits;
+                    ret = vhdx_co_write_sector_bitmap(bs, s, sb_file_offset,
+                                                      bm_byte_off,
+                                                      bm_byte_cnt,
+                                                      sector_in_block,
+                                                      sinfo.sectors_avail);
+                }
                 if (ret < 0) {
                     goto exit;
                 }
             }
+            break;
 
-            nb_sectors -= sinfo.sectors_avail;
-            sector_num += sinfo.sectors_avail;
-            bytes_done += sinfo.bytes_avail;
-
+        default:
+            ret = -EIO;
+            goto exit;
+            break;
         }
+
+        if (bat_update) {
+            /* this will update the BAT entry into the log journal, and
+             * then flush the log journal out to disk */
+            ret =  vhdx_log_write_and_flush(bs, s, &bat_entry,
+                                            sizeof(VHDXBatEntry),
+                                            bat_entry_offset);
+            if (ret < 0) {
+                goto exit;
+            }
+        }
+
+        nb_sectors -= sinfo.sectors_avail;
+        sector_num += sinfo.sectors_avail;
+        bytes_done += sinfo.bytes_avail;
     }
 
     goto exit;
@@ -1515,7 +2064,8 @@ exit:
  */
 static int coroutine_fn GRAPH_UNLOCKED
 vhdx_create_new_headers(BlockBackend *blk, uint64_t image_size,
-                        uint32_t log_size)
+                        uint32_t log_size,
+                        const MSGUID *parent_data_guid)
 {
     BlockDriverState *bs = blk_bs(blk);
     BdrvChild *child;
@@ -1533,7 +2083,12 @@ vhdx_create_new_headers(BlockBackend *blk, uint64_t image_size,
     hdr->log_length      = log_size;
     hdr->log_offset      = VHDX_HEADER_SECTION_END;
     vhdx_guid_generate(&hdr->file_write_guid);
-    vhdx_guid_generate(&hdr->data_write_guid);
+    if (parent_data_guid) {
+        /* Differencing disk: inherit data_write_guid from parent */
+        hdr->data_write_guid = *parent_data_guid;
+    } else {
+        vhdx_guid_generate(&hdr->data_write_guid);
+    }
 
     /* XXX Ugly way to get blk->root, but that's a feature, not a bug. This
      * hack makes it obvious that vhdx_write_header() bypasses the BlockBackend
@@ -1582,12 +2137,19 @@ exit:
 static int coroutine_fn
 vhdx_create_new_metadata(BlockBackend *blk, uint64_t image_size,
                          uint32_t block_size, uint32_t sector_size,
-                         uint64_t metadata_offset, VHDXImageType type)
+                         uint32_t phys_sector_size,
+                         uint64_t metadata_offset, VHDXImageType type,
+                         const char *backing_file,
+                         const MSGUID *parent_data_guid,
+                         const MSGUID *parent_page83)
 {
     int ret = 0;
     uint32_t offset = 0;
     void *buffer = NULL;
     void *entry_buffer;
+    void *parent_buffer = NULL;
+    uint32_t parent_buffer_size = 0;
+    uint32_t entry_buffer_size;
     VHDXMetadataTableHeader *md_table;
     VHDXMetadataTableEntry  *md_table_entry;
 
@@ -1598,7 +2160,8 @@ vhdx_create_new_metadata(BlockBackend *blk, uint64_t image_size,
     VHDXVirtualDiskLogicalSectorSize  *mt_log_sector_size;
     VHDXVirtualDiskPhysicalSectorSize *mt_phys_sector_size;
 
-    entry_buffer = g_malloc0(VHDX_METADATA_ENTRY_BUFFER_SIZE);
+    entry_buffer_size = VHDX_METADATA_ENTRY_BUFFER_SIZE;
+    entry_buffer = g_malloc0(entry_buffer_size);
 
     mt_file_params = entry_buffer;
     offset += sizeof(VHDXFileParameters);
@@ -1614,19 +2177,27 @@ vhdx_create_new_metadata(BlockBackend *blk, uint64_t image_size,
     if (type == VHDX_TYPE_FIXED) {
         mt_file_params->data_bits |= VHDX_PARAMS_LEAVE_BLOCKS_ALLOCED;
         mt_file_params->data_bits = cpu_to_le32(mt_file_params->data_bits);
+    } else if (type == VHDX_TYPE_DIFFERENCING) {
+        mt_file_params->data_bits |= VHDX_PARAMS_HAS_PARENT;
+        mt_file_params->data_bits = cpu_to_le32(mt_file_params->data_bits);
     }
 
-    vhdx_guid_generate(&mt_page83->page_83_data);
+    if (parent_page83 && type == VHDX_TYPE_DIFFERENCING) {
+        /* Differencing disk: inherit page83 from parent */
+        mt_page83->page_83_data = *parent_page83;
+    } else {
+        vhdx_guid_generate(&mt_page83->page_83_data);
+    }
     cpu_to_leguids(&mt_page83->page_83_data);
     mt_virtual_size->virtual_disk_size        = cpu_to_le64(image_size);
     mt_log_sector_size->logical_sector_size   = cpu_to_le32(sector_size);
-    mt_phys_sector_size->physical_sector_size = cpu_to_le32(sector_size);
+    mt_phys_sector_size->physical_sector_size = cpu_to_le32(phys_sector_size);
 
     buffer = g_malloc0(VHDX_HEADER_BLOCK_SIZE);
     md_table = buffer;
 
     md_table->signature   = VHDX_METADATA_SIGNATURE;
-    md_table->entry_count = 5;
+    md_table->entry_count = (type == VHDX_TYPE_DIFFERENCING) ? 6 : 5;
     vhdx_metadata_header_le_export(md_table);
 
 
@@ -1671,7 +2242,148 @@ vhdx_create_new_metadata(BlockBackend *blk, uint64_t image_size,
     md_table_entry[4].length  = sizeof(VHDXVirtualDiskPhysicalSectorSize);
     md_table_entry[4].data_bits |= VHDX_META_FLAGS_IS_REQUIRED |
                                    VHDX_META_FLAGS_IS_VIRTUAL_DISK;
+    offset += md_table_entry[4].length;
     vhdx_metadata_entry_le_export(&md_table_entry[4]);
+
+    /* For differencing images, add a parent locator metadata entry.
+     *
+     * Windows expects 5 entries in the parent locator:
+     *   0. parent_linkage   -> parent's data_write_guid (lowercase)
+     *   1. absolute_win32_path -> Windows-style absolute path
+     *   2. relative_path    -> Windows-style relative path (.\filename)
+     *   3. volume_path      -> empty or volume GUID path
+     *   4. parent_linkage2  -> all zeros GUID
+     *
+     * For Linux-created images we provide the paths we know and use
+     * backslash separators so Windows can parse them.
+     */
+    if (type == VHDX_TYPE_DIFFERENCING && backing_file) {
+        #define NUM_PL_ENTRIES 5
+        const char *keys[NUM_PL_ENTRIES] = {
+            "parent_linkage",
+            "absolute_win32_path",
+            "relative_path",
+            "volume_path",
+            "parent_linkage2",
+        };
+        char guid_str[64];
+        char guid_str2[64] = "{00000000-0000-0000-0000-000000000000}";
+        g_autofree char *win_rel_path = NULL;
+        g_autofree char *win_abs_path = NULL;
+        const char *vals[NUM_PL_ENTRIES];
+        g_autofree gunichar2 *keys_u16[NUM_PL_ENTRIES] = { NULL };
+        g_autofree gunichar2 *vals_u16[NUM_PL_ENTRIES] = { NULL };
+        glong key_items[NUM_PL_ENTRIES], val_items[NUM_PL_ENTRIES];
+        uint32_t key_bytes[NUM_PL_ENTRIES], val_bytes[NUM_PL_ENTRIES];
+        uint32_t parent_data_size;
+        uint32_t parent_offset;
+        VHDXParentLocatorHeader *pl_hdr;
+        VHDXParentLocatorEntry *pl_entries;
+        int n;
+
+        /* Format the parent's data_write_guid as a lowercase GUID string */
+        snprintf(guid_str, sizeof(guid_str),
+                 "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                 parent_data_guid->data1,
+                 parent_data_guid->data2,
+                 parent_data_guid->data3,
+                 parent_data_guid->data4[0], parent_data_guid->data4[1],
+                 parent_data_guid->data4[2], parent_data_guid->data4[3],
+                 parent_data_guid->data4[4], parent_data_guid->data4[5],
+                 parent_data_guid->data4[6], parent_data_guid->data4[7]);
+
+        /* Build Windows-style relative path: .\filename.vhdx
+         * Extract just the filename from the backing_file path */
+        {
+            const char *basename = strrchr(backing_file, '/');
+            if (!basename) {
+                basename = strrchr(backing_file, '\\');
+            }
+            basename = basename ? basename + 1 : backing_file;
+            win_rel_path = g_strdup_printf(".\\%s", basename);
+        }
+
+        /* Build Windows-style absolute path with backslashes */
+        {
+            int i;
+            win_abs_path = g_strdup(backing_file);
+            for (i = 0; win_abs_path[i]; i++) {
+                if (win_abs_path[i] == '/') {
+                    win_abs_path[i] = '\\';
+                }
+            }
+        }
+
+        vals[0] = guid_str;          /* parent_linkage */
+        vals[1] = win_abs_path;       /* absolute_win32_path */
+        vals[2] = win_rel_path;       /* relative_path */
+        vals[3] = "";                 /* volume_path (empty) */
+        vals[4] = guid_str2;          /* parent_linkage2 (zeros) */
+
+        /* Convert all keys and values to UTF-16 LE */
+        parent_data_size = sizeof(VHDXParentLocatorHeader)
+                           + NUM_PL_ENTRIES * sizeof(VHDXParentLocatorEntry);
+        for (n = 0; n < NUM_PL_ENTRIES; n++) {
+            keys_u16[n] = g_utf8_to_utf16(keys[n], -1, NULL,
+                                           &key_items[n], NULL);
+            vals_u16[n] = g_utf8_to_utf16(vals[n], -1, NULL,
+                                           &val_items[n], NULL);
+            if (!keys_u16[n] || !vals_u16[n]) {
+                ret = -EINVAL;
+                goto exit;
+            }
+            key_bytes[n] = key_items[n] * sizeof(gunichar2);
+            val_bytes[n] = val_items[n] * sizeof(gunichar2);
+            parent_data_size += key_bytes[n] + val_bytes[n];
+        }
+
+        parent_buffer_size = parent_data_size;
+        parent_buffer = g_malloc0(parent_data_size);
+
+        /* Header */
+        pl_hdr = parent_buffer;
+        pl_hdr->locator_type = parent_vhdx_guid;
+        pl_hdr->key_value_count = NUM_PL_ENTRIES;
+        vhdx_parent_locator_header_le_export(pl_hdr);
+
+        /* Entries and strings */
+        pl_entries = parent_buffer + sizeof(VHDXParentLocatorHeader);
+        parent_offset = sizeof(VHDXParentLocatorHeader)
+                        + NUM_PL_ENTRIES * sizeof(VHDXParentLocatorEntry);
+
+        for (n = 0; n < NUM_PL_ENTRIES; n++) {
+            uint8_t *dst;
+            int i;
+
+            pl_entries[n].key_offset = parent_offset;
+            pl_entries[n].key_length = key_bytes[n];
+            pl_entries[n].value_offset = parent_offset + key_bytes[n];
+            pl_entries[n].value_length = val_bytes[n];
+            vhdx_parent_locator_entry_le_export(&pl_entries[n]);
+
+            /* Write key string in UTF-16 LE */
+            dst = parent_buffer + parent_offset;
+            for (i = 0; i < key_items[n]; i++) {
+                uint16_t c = cpu_to_le16(keys_u16[n][i]);
+                memcpy(dst + i * 2, &c, 2);
+            }
+            /* Write value string in UTF-16 LE */
+            dst = parent_buffer + parent_offset + key_bytes[n];
+            for (i = 0; i < val_items[n]; i++) {
+                uint16_t c = cpu_to_le16(vals_u16[n][i]);
+                memcpy(dst + i * 2, &c, 2);
+            }
+            parent_offset += key_bytes[n] + val_bytes[n];
+        }
+        #undef NUM_PL_ENTRIES
+
+        /* Add the parent locator table entry */
+        md_table_entry[5].item_id = parent_locator_guid;
+        md_table_entry[5].offset  = offset;
+        md_table_entry[5].length  = parent_data_size;
+        md_table_entry[5].data_bits |= VHDX_META_FLAGS_IS_REQUIRED;
+        vhdx_metadata_entry_le_export(&md_table_entry[5]);
+    }
 
     ret = blk_co_pwrite(blk, metadata_offset, VHDX_HEADER_BLOCK_SIZE, buffer, 0);
     if (ret < 0) {
@@ -1679,15 +2391,26 @@ vhdx_create_new_metadata(BlockBackend *blk, uint64_t image_size,
     }
 
     ret = blk_co_pwrite(blk, metadata_offset + (64 * KiB),
-                        VHDX_METADATA_ENTRY_BUFFER_SIZE, entry_buffer, 0);
+                        entry_buffer_size, entry_buffer, 0);
     if (ret < 0) {
         goto exit;
+    }
+
+    /* Write parent locator data after the standard metadata entries */
+    if (type == VHDX_TYPE_DIFFERENCING && parent_buffer) {
+        ret = blk_co_pwrite(blk,
+                            metadata_offset + (64 * KiB) + entry_buffer_size,
+                            parent_buffer_size, parent_buffer, 0);
+        if (ret < 0) {
+            goto exit;
+        }
     }
 
 
 exit:
     g_free(buffer);
     g_free(entry_buffer);
+    g_free(parent_buffer);
     return ret;
 }
 
@@ -1722,7 +2445,7 @@ vhdx_create_bat(BlockBackend *blk, BDRVVHDXState *s,
     data_file_offset = file_offset + length + 5 * MiB;
     total_sectors = image_size >> s->logical_sector_size_bits;
 
-    if (type == VHDX_TYPE_DYNAMIC) {
+    if (type == VHDX_TYPE_DYNAMIC || type == VHDX_TYPE_DIFFERENCING) {
         /* All zeroes, so we can just extend the file - the end of the BAT
          * is the furthest thing we have written yet */
         ret = blk_co_truncate(blk, data_file_offset, false, PREALLOC_MODE_OFF,
@@ -1822,6 +2545,14 @@ vhdx_create_new_region_table(BlockBackend *blk, uint64_t image_size,
     s->block_size = block_size;
     s->logical_sector_size = sector_size;
 
+    /*
+     * For differencing images, set parent_entries to a non-NULL sentinel
+     * so that vhdx_calc_bat_entries() includes sector bitmap entries.
+     */
+    if (type == VHDX_TYPE_DIFFERENCING) {
+        s->parent_entries = (VHDXParentLocatorEntry *)1;
+    }
+
     vhdx_set_shift_bits(s);
 
     vhdx_calc_bat_entries(s);
@@ -1843,12 +2574,14 @@ vhdx_create_new_region_table(BlockBackend *blk, uint64_t image_size,
     rt_bat->guid        = bat_guid;
     rt_bat->length      = ROUND_UP(s->bat_entries * sizeof(VHDXBatEntry), MiB);
     rt_bat->file_offset = ROUND_UP(VHDX_HEADER_SECTION_END + log_size, MiB);
+    rt_bat->data_bits   = VHDX_REGION_ENTRY_REQUIRED;
     s->bat_offset = rt_bat->file_offset;
 
     rt_metadata->guid        = metadata_guid;
     rt_metadata->file_offset = ROUND_UP(rt_bat->file_offset + rt_bat->length,
                                         MiB);
     rt_metadata->length      = 1 * MiB; /* min size, and more than enough */
+    rt_metadata->data_bits   = VHDX_REGION_ENTRY_REQUIRED;
     *metadata_offset = rt_metadata->file_offset;
 
     bat_file_offset = rt_bat->file_offset;
@@ -1886,7 +2619,13 @@ vhdx_create_new_region_table(BlockBackend *blk, uint64_t image_size,
     }
 
 exit:
-    g_free(s);
+    if (s) {
+        /* Reset sentinel value before freeing */
+        if (type == VHDX_TYPE_DIFFERENCING) {
+            s->parent_entries = NULL;
+        }
+        g_free(s);
+    }
     g_free(buffer);
     return ret;
 }
@@ -1919,6 +2658,7 @@ vhdx_co_create(BlockdevCreateOptions *opts, Error **errp)
     uint64_t image_size;
     uint32_t log_size;
     uint32_t block_size;
+    uint32_t phys_sector_size = 512;
     uint64_t signature;
     uint64_t metadata_offset;
     bool use_zero_blocks = false;
@@ -1926,6 +2666,8 @@ vhdx_co_create(BlockdevCreateOptions *opts, Error **errp)
     gunichar2 *creator = NULL;
     glong creator_items;
     VHDXImageType image_type;
+    MSGUID parent_data_guid = { 0 };
+    MSGUID parent_page83 = { 0 };
 
     assert(opts->driver == BLOCKDEV_DRIVER_VHDX);
     vhdx_opts = &opts->u.vhdx;
@@ -1961,21 +2703,60 @@ vhdx_co_create(BlockdevCreateOptions *opts, Error **errp)
         vhdx_opts->subformat = BLOCKDEV_VHDX_SUBFORMAT_DYNAMIC;
     }
 
-    switch (vhdx_opts->subformat) {
-    case BLOCKDEV_VHDX_SUBFORMAT_DYNAMIC:
-        image_type = VHDX_TYPE_DYNAMIC;
-        break;
-    case BLOCKDEV_VHDX_SUBFORMAT_FIXED:
-        image_type = VHDX_TYPE_FIXED;
-        break;
-    default:
-        g_assert_not_reached();
+    if (vhdx_opts->backing_file) {
+        BlockDriverState *parent_bs;
+        BDRVVHDXState *parent_s;
+
+        image_type = VHDX_TYPE_DIFFERENCING;
+        /* Differencing disks must use NOT_PRESENT (not ZERO) for unallocated
+         * blocks, so that reads fall through to the parent image. */
+        use_zero_blocks = false;
+
+        /* Open the parent to read its data_write_guid for parent_linkage */
+        parent_bs = bdrv_co_open(vhdx_opts->backing_file, NULL, NULL,
+                                 BDRV_O_NO_BACKING, errp);
+        if (!parent_bs) {
+            error_prepend(errp, "Could not open parent image: ");
+            return -EIO;
+        }
+        parent_s = parent_bs->opaque;
+        parent_data_guid = parent_s->headers[parent_s->curr_header]->data_write_guid;
+        phys_sector_size = parent_s->physical_sector_size;
+
+        /* Read page83 from parent metadata */
+        {
+            VHDXPage83Data p83;
+            uint64_t p83_off = parent_s->metadata_rt.file_offset
+                             + parent_s->metadata_entries.page83_data_entry.offset;
+            ret = bdrv_co_pread(parent_bs->file, p83_off, sizeof(p83), &p83, 0);
+            if (ret == 0) {
+                leguid_to_cpus(&p83.page_83_data);
+                parent_page83 = p83.page_83_data;
+            }
+        }
+
+        bdrv_co_unref(parent_bs);
+    } else {
+        switch (vhdx_opts->subformat) {
+        case BLOCKDEV_VHDX_SUBFORMAT_DYNAMIC:
+            image_type = VHDX_TYPE_DYNAMIC;
+            break;
+        case BLOCKDEV_VHDX_SUBFORMAT_FIXED:
+            image_type = VHDX_TYPE_FIXED;
+            break;
+        default:
+            g_assert_not_reached();
+        }
     }
 
     /* These are pretty arbitrary, and mainly designed to keep the BAT
      * size reasonable to load into RAM */
     if (vhdx_opts->has_block_size) {
         block_size = vhdx_opts->block_size;
+    } else if (image_type == VHDX_TYPE_DIFFERENCING) {
+        /* VHDX spec recommends 2 MB for differencing disks. Smaller blocks
+         * mean less wasted space since only written sectors are stored. */
+        block_size = 2 * MiB;
     } else {
         if (image_size > 32 * TiB) {
             block_size = 64 * MiB;
@@ -2040,7 +2821,9 @@ vhdx_co_create(BlockdevCreateOptions *opts, Error **errp)
 
 
     /* Creates (B),(C) */
-    ret = vhdx_create_new_headers(blk, image_size, log_size);
+    ret = vhdx_create_new_headers(blk, image_size, log_size,
+                                  image_type == VHDX_TYPE_DIFFERENCING
+                                  ? &parent_data_guid : NULL);
     if (ret < 0) {
         error_setg_errno(errp, -ret, "Failed to write image headers");
         goto delete_and_exit;
@@ -2056,7 +2839,11 @@ vhdx_co_create(BlockdevCreateOptions *opts, Error **errp)
 
     /* Creates (H) */
     ret = vhdx_create_new_metadata(blk, image_size, block_size, 512,
-                                   metadata_offset, image_type);
+                                   phys_sector_size,
+                                   metadata_offset, image_type,
+                                   vhdx_opts->backing_file,
+                                   &parent_data_guid,
+                                   &parent_page83);
     if (ret < 0) {
         error_setg_errno(errp, -ret, "Failed to initialize metadata");
         goto delete_and_exit;
@@ -2084,11 +2871,15 @@ vhdx_co_create_opts(BlockDriver *drv, const char *filename,
         { VHDX_BLOCK_OPT_LOG_SIZE,      "log-size" },
         { VHDX_BLOCK_OPT_BLOCK_SIZE,    "block-size" },
         { VHDX_BLOCK_OPT_ZERO,          "block-state-zero" },
+        { BLOCK_OPT_BACKING_FILE,       "backing-file" },
         { NULL, NULL },
     };
 
     /* Parse options and convert legacy syntax */
     qdict = qemu_opts_to_qdict_filtered(opts, NULL, &vhdx_create_opts, true);
+
+    /* Remove backing_fmt - it's handled by qemu-img, not the QAPI schema */
+    qdict_del(qdict, BLOCK_OPT_BACKING_FMT);
 
     if (!qdict_rename_keys(qdict, opt_renames, errp)) {
         ret = -EINVAL;
@@ -2160,6 +2951,50 @@ fail:
     return ret;
 }
 
+static int coroutine_fn GRAPH_RDLOCK
+vhdx_co_block_status(BlockDriverState *bs, unsigned int mode,
+                     int64_t offset, int64_t bytes,
+                     int64_t *pnum, int64_t *map,
+                     BlockDriverState **file)
+{
+    BDRVVHDXState *s = bs->opaque;
+    VHDXSectorInfo sinfo;
+    int64_t sector_num;
+    int nb_sectors;
+    int bat_state;
+
+    sector_num = offset >> s->logical_sector_size_bits;
+    nb_sectors = bytes >> s->logical_sector_size_bits;
+
+    vhdx_block_translate(s, sector_num, nb_sectors, &sinfo);
+
+    *pnum = sinfo.bytes_avail;
+
+    bat_state = s->bat[sinfo.bat_idx] & VHDX_BAT_STATE_BIT_MASK;
+
+    switch (bat_state) {
+    case PAYLOAD_BLOCK_NOT_PRESENT:
+    case PAYLOAD_BLOCK_UNDEFINED:
+    case PAYLOAD_BLOCK_UNMAPPED:
+    case PAYLOAD_BLOCK_UNMAPPED_v095:
+    case PAYLOAD_BLOCK_PARTIALLY_PRESENT:
+        /* Unallocated: block layer will check backing if present */
+        return 0;
+
+    case PAYLOAD_BLOCK_ZERO:
+        return BDRV_BLOCK_ZERO;
+
+    case PAYLOAD_BLOCK_FULLY_PRESENT:
+        *file = bs->file->bs;
+        *map = sinfo.file_offset;
+        return BDRV_BLOCK_DATA | BDRV_BLOCK_OFFSET_VALID;
+
+    default:
+        return -EIO;
+    }
+}
+
+
 /* If opened r/w, the VHDX driver will automatically replay the log,
  * if one is present, inside the vhdx_open() call.
  *
@@ -2186,6 +3021,11 @@ static int GRAPH_RDLOCK vhdx_has_zero_init(BlockDriverState *bs)
 {
     BDRVVHDXState *s = bs->opaque;
     int state;
+
+    /* Differencing disks depend on parent content, not zeros */
+    if (s->params.data_bits & VHDX_PARAMS_HAS_PARENT) {
+        return 0;
+    }
 
     /*
      * Check the subformat: Fixed images have all BAT entries present,
@@ -2241,6 +3081,16 @@ static QemuOptsList vhdx_create_opts = {
                    "Non-standard, but default.  Do not set to 'off' when "
                    "using 'qemu-img convert' with subformat=dynamic."
        },
+       {
+           .name = BLOCK_OPT_BACKING_FILE,
+           .type = QEMU_OPT_STRING,
+           .help = "File name of a parent image"
+       },
+       {
+           .name = BLOCK_OPT_BACKING_FMT,
+           .type = QEMU_OPT_STRING,
+           .help = "Image format of the parent image"
+       },
        { NULL }
     }
 };
@@ -2259,9 +3109,11 @@ static BlockDriver bdrv_vhdx = {
     .bdrv_co_create_opts    = vhdx_co_create_opts,
     .bdrv_co_get_info       = vhdx_co_get_info,
     .bdrv_co_check          = vhdx_co_check,
+    .bdrv_co_block_status   = vhdx_co_block_status,
     .bdrv_has_zero_init     = vhdx_has_zero_init,
 
     .is_format              = true,
+    .supports_backing       = true,
     .create_opts            = &vhdx_create_opts,
 };
 
